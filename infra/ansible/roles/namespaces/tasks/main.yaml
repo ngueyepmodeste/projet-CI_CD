@@ -1,0 +1,10 @@
+---
+# Crée les namespaces "staging" et "prod" si absents (idempotent).
+
+- name: Créer les namespaces de déploiement
+  ansible.builtin.shell: |
+    k3s kubectl get ns {{ item }} || k3s kubectl create ns {{ item }}
+  loop:
+    - staging
+    - prod
+  changed_when: false

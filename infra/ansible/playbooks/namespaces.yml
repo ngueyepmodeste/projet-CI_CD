@@ -1,0 +1,8 @@
+---
+- name: Créer les namespaces de déploiement (staging/prod)
+  hosts: ec2
+  become: true
+  gather_facts: false
+
+  roles:
+    - role: namespaces
