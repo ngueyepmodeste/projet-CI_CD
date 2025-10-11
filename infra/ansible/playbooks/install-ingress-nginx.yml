@@ -1,0 +1,8 @@
+---
+- name: Installer NGINX Ingress Controller (sans Helm) et attendre Ready
+  hosts: ec2
+  become: true
+  gather_facts: false
+
+  roles:
+    - role: ingress_nginx
