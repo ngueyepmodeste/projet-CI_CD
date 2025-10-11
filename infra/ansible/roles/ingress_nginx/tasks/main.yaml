@@ -1,0 +1,25 @@
+---
+# Déploiement ingress-nginx via les manifests officiels (provider baremetal).
+# Idempotent : si le deploy existe, on ne réapplique que si nécessaire, et on attend Ready.
+
+- name: Créer le namespace ingress-nginx s'il n'existe pas
+  ansible.builtin.shell: |
+    k3s kubectl get ns ingress-nginx || k3s kubectl create ns ingress-nginx
+  changed_when: false
+
+- name: Vérifier la présence du Deployment ingress-nginx-controller
+  ansible.builtin.shell: |
+    k3s kubectl -n ingress-nginx get deploy ingress-nginx-controller
+  register: ingress_present
+  failed_when: false
+  changed_when: false
+
+- name: Appliquer les manifests officiels (si absent)
+  ansible.builtin.shell: |
+    k3s kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/baremetal/deploy.yaml
+  when: ingress_present.rc != 0
+
+- name: Attendre que le controller soit Ready
+  ansible.builtin.shell: |
+    k3s kubectl -n ingress-nginx rollout status deploy/ingress-nginx-controller --timeout=300s
+  changed_when: false
