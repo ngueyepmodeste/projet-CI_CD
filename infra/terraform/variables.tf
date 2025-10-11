@@ -10,5 +10,5 @@ variable "instance_type" {
 variable "key_name" {
   type = string
   description = "Nom du Key Pair AWS"
-  default = "alpha-one_key"
+  default = "test_key"
 }
