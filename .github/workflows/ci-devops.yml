@@ -128,11 +128,12 @@ jobs:
           done
 
   deploy:
-    name: Déploiement ${{ env.TARGET_NAMESPACE }}
+    name: Déploiement
     runs-on: ubuntu-latest
     needs: [terraform_provision, ssh_prepare, ansible_bootstrap]
     env:
-      EC2_IP: ${{ needs.terraform_provision.outputs.ec2_ip }}
+       EC2_IP: ${{ needs.terraform_provision.outputs.ec2_ip }}
+       TARGET_NAMESPACE: ${{ github.ref_name == 'main' && 'prod' || 'staging' }}
     steps:
       - uses: actions/checkout@v4
 
