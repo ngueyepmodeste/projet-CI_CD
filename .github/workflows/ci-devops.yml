@@ -102,6 +102,21 @@ jobs:
       EC2_IP: ${{ needs.terraform_provision.outputs.ec2_ip }}
     steps:
       - uses: actions/checkout@v4
+      - name: SSH agent (add key)
+        run: |
+          eval "$(ssh-agent -s)"
+          echo "$SSH_PRIVATE_KEY" > key.pem
+          chmod 600 key.pem
+          ssh-add key.pem
+        env:
+         SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Add EC2 to known_hosts
+        run: |
+         ssh-keyscan -H -p ${{ env.SSH_PORT }} ${{ env.EC2_IP }} >> ~/.ssh/known_hosts
+
+      - name: Sanity SSH
+        run: ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "echo ok"
 
       - name: Inventaire dynamique
         run: |
@@ -141,6 +156,22 @@ jobs:
        TARGET_NAMESPACE: ${{ github.ref_name == 'main' && 'prod' || 'staging' }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: SSH agent (add key)
+        run: |
+          eval "$(ssh-agent -s)"
+          echo "$SSH_PRIVATE_KEY" > key.pem
+          chmod 600 key.pem
+          ssh-add key.pem
+        env:
+         SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Add EC2 to known_hosts
+        run: |
+         ssh-keyscan -H -p ${{ env.SSH_PORT }} ${{ env.EC2_IP }} >> ~/.ssh/known_hosts
+
+      - name: Sanity SSH
+        run: ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "echo ok"
 
       - name: Copier /k8s vers l’EC2
         run: |
