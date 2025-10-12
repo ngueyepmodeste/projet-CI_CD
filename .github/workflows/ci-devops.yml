@@ -290,6 +290,23 @@ jobs:
                sudo k3s kubectl -n ${TARGET_NAMESPACE} patch \$R --type merge -p '{\"spec\":{\"ingressClassName\":\"nginx\"}}' || true; \
              done"
 
+      - name: Wait for Service endpoints (ic-webapp-service)
+        run: |
+          set -e
+          SVC=ic-webapp-service
+          # boucle max ~5 minutes (60 * 5s)
+          for i in {1..60}; do
+            EP=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+              "sudo k3s kubectl -n ${TARGET_NAMESPACE} get endpoints ${SVC} -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null" || true)
+            if [ -n "$EP" ]; then
+              echo "Endpoints ready on ${SVC}: ${EP}"
+              break
+            fi
+            echo "Waiting endpoints for ${SVC}... ($i/60)"; sleep 5
+          done
+          test -n "$EP"
+
+
       - name: Rollout & Healthcheck
         run: |
          set -e
