@@ -52,6 +52,7 @@ jobs:
           for i in 1 2 3; do terraform init && break || sleep 5; done
           
       - name: Terraform validate
+        working-directory: infra/terraform
         run: terraform -chdir=infra/terraform validate
 
   # 2) CODE
