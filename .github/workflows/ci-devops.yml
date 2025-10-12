@@ -1,4 +1,4 @@
-name: CI/CD DevOps (staging→prod)
+name: CI/CD DevOps (staging->prod, infinity loop)
 
 on:
   push:
@@ -6,23 +6,111 @@ on:
 
 concurrency:
   group: deploy-${{ github.ref_name }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 env:
-  APP_IMAGE: ${{ vars.APP_IMAGE }}                 
+  APP_IMAGE: ${{ vars.APP_IMAGE }}
   AWS_DEFAULT_REGION: ${{ vars.AWS_DEFAULT_REGION }}
-  SSH_USER: ${{ vars.SSH_USER }}                   
-  SSH_PORT: ${{ vars.SSH_PORT }}                   
+  SSH_USER: ${{ vars.SSH_USER }}
+  SSH_PORT: ${{ vars.SSH_PORT }}
   TARGET_NAMESPACE: ${{ github.ref_name == 'main' && 'prod' || 'staging' }}
 
 jobs:
+  # 1) PLAN
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
+      - name: Install lint tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y yamllint
+
+      - name: YAML lint (k8s/)
+        run: |
+          if [ -d k8s ]; then
+            yamllint -c .yamllint.yml k8s || true
+          else
+            echo "No k8s/ directory, skipping yamllint"
+          fi
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.6
+          terraform_wrapper: false
+
+      - name: Terraform validate
+        run: terraform -chdir=infra/terraform validate
+
+  # 2) CODE
+  code_quality:
+    runs-on: ubuntu-latest
+    needs: plan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Repo hygiene (placeholder)
+        run: |
+          echo "Add pre-commit/flake8/eslint later"
+          test -f README.md || echo "INFO: README missing"
+
+  # 3) BUILD
+  build_artifacts:
+    runs-on: ubuntu-latest
+    needs: code_quality
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check image exists (best-effort)
+        run: |
+          echo "Checking image: ${APP_IMAGE}"
+          docker --version || true
+          docker manifest inspect "${APP_IMAGE}" >/dev/null 2>&1 || echo "WARN: cannot check manifest on this runner"
+      - name: Package k8s manifests
+        run: |
+          if [ -f VERSION ]; then
+            tar czf k8s-artifacts.tgz k8s VERSION
+          else
+            tar czf k8s-artifacts.tgz k8s
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: k8s-artifacts
+          path: k8s-artifacts.tgz
+
+  # 4) TESTS
+  tests:
+    runs-on: ubuntu-latest
+    needs: build_artifacts
+    steps:
+      - uses: actions/checkout@v4
+      - name: Quick tests (placeholder)
+        run: echo "Add unit/integration tests later"
+
+  # 5) RELEASE (metadata)
+  release:
+    runs-on: ubuntu-latest
+    needs: tests
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute release metadata
+        run: |
+          echo "ref=${{ github.ref_name }}" > release.txt
+          echo "sha=${{ github.sha }}" >> release.txt
+          echo "image=${APP_IMAGE}" >> release.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-metadata
+          path: release.txt
+
+  # 6) PROVISION (Terraform) — TON BLOC ORIGINAL, avec setup terraform
   terraform_provision:
     name: Provision EC2 (auto-réparable)
     runs-on: ubuntu-latest
+    needs: release
     defaults:
       run:
         working-directory: infra/terraform
@@ -31,7 +119,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure AWS credentials
+      - name: Configure AWS
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -51,12 +139,12 @@ jobs:
       - name: Terraform validate
         run: terraform validate
 
-      - name: Terraform plan (first try)
+      - name: Terraform plan (1)
         id: plan1
         continue-on-error: true
         run: terraform plan -no-color
 
-      - name: Auto-fix resource conflicts (destroy then plan)
+      - name: Auto-fix conflits (destroy puis plan)
         if: steps.plan1.outcome == 'failure'
         run: |
           terraform destroy -auto-approve || true
@@ -66,69 +154,37 @@ jobs:
         run: |
           for i in 1 2 3; do terraform apply -auto-approve && break || sleep 10; done
 
-      - name: (debug) List Terraform outputs
-        run: terraform output -json || true
-
-      - name: Output EC2 public IP (robust)
+      - name: Output IP publique
         id: out
         run: |
-          set -e
-          # 1) Try your expected output name
           IP=$(terraform output -raw ec2_public_ip 2>/dev/null || true)
-
-          # 2) Try common alternative
-          if [ -z "$IP" ]; then
-            IP=$(terraform output -raw public_ip 2>/dev/null || true)
-          fi
-
-          # 3) Fallback via AWS (by Name tag)
+          if [ -z "$IP" ]; then IP=$(terraform output -raw public_ip 2>/dev/null || true); fi
           if [ -z "$IP" ] || [ "$IP" = "None" ]; then
-            IP=$(aws ec2 describe-instances \
-              --filters "Name=tag:Name,Values=ic-webapp-ec2" "Name=instance-state-name,Values=running" \
-              --query "Reservations[].Instances[].PublicIpAddress" --output text 2>/dev/null || true)
-          fi
-
-          # 4) Wait a bit if still empty
-          if [ -z "$IP" ] || [ "$IP" = "None" ]; then
-            echo "Waiting for public IP to attach..."
-            for i in {1..12}; do
-              IP=$(aws ec2 describe-instances \
-                --filters "Name=tag:Name,Values=ic-webapp-ec2" "Name=instance-state-name,Values=running" \
-                --query "Reservations[].Instances[].PublicIpAddress" --output text 2>/dev/null || true)
-              [ -n "$IP" ] && [ "$IP" != "None" ] && break
-              sleep 5
-            done
-          fi
-
-          if [ -z "$IP" ] || [ "$IP" = "None" ]; then
-            echo "❌ Could not resolve EC2 public IP. Check outputs.tf or AWS tagging." >&2
+            echo "ERROR: Terraform output 'ec2_public_ip' (or 'public_ip') not found"
             exit 1
           fi
-
           echo "ec2_ip=${IP}" >> $GITHUB_OUTPUT
 
+  # 7) BOOTSTRAP (k3s + NGINX + namespaces) — TON BLOC ORIGINAL, avec SSH préparé et install k3s sudo
   ansible_bootstrap:
     name: k3s sans Traefik + NGINX Ingress + namespaces
     runs-on: ubuntu-latest
     needs: terraform_provision
-    env:
-      EC2_IP: ${{ needs.terraform_provision.outputs.ec2_ip }}
     defaults:
       run:
         working-directory: infra/ansible
+    env:
+      EC2_IP: ${{ needs.terraform_provision.outputs.ec2_ip }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Prepare SSH (agent + dir + known_hosts)
         run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
           eval "$(ssh-agent -s)"
           printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
           ssh-add ~/.ssh/id_rsa
-
           ssh-keyscan -H -p "${SSH_PORT}" "${EC2_IP}" >> ~/.ssh/known_hosts 2>/dev/null || true
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -163,29 +219,30 @@ jobs:
             ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl get ns $NS || sudo k3s kubectl create ns $NS"
           done
 
+  # 8) DEPLOY — TON BLOC ORIGINAL, avec apply en 2 phases + healthcheck robuste
   deploy:
     name: Déploiement
     runs-on: ubuntu-latest
     needs: [terraform_provision, ansible_bootstrap]
     env:
-      EC2_IP: ${{ needs.terraform_provision.outputs.ec2_ip }}
-      TARGET_NAMESPACE: ${{ github.ref_name == 'main' && 'prod' || 'staging' }}
+       EC2_IP: ${{ needs.terraform_provision.outputs.ec2_ip }}
+       TARGET_NAMESPACE: ${{ github.ref_name == 'main' && 'prod' || 'staging' }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Prepare SSH (agent + dir + known_hosts)
         run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
           eval "$(ssh-agent -s)"
           printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
           ssh-add ~/.ssh/id_rsa
-
           ssh-keyscan -H -p "${SSH_PORT}" "${EC2_IP}" >> ~/.ssh/known_hosts 2>/dev/null || true
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Sanity SSH
+        run: ssh -o BatchMode=yes ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "echo ok"
 
       - name: Copier /k8s vers l’EC2
         run: |
@@ -195,13 +252,14 @@ jobs:
         run: |
           ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "grep -q 'ingressClassName:' /home/${SSH_USER}/k8s/ingress.yaml || echo 'NOTE: ajoute ingressClassName: nginx dans ingress.yaml'"
 
-      # IMPORTANT : appliquer d'abord les namespaces (cluster-scoped, pas de -n)
+      # Phase 1 : Namespaces (cluster-scoped, pas de -n)
       - name: Apply namespaces (idempotent)
         run: |
           ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl apply --server-side --force-conflicts -f /home/${SSH_USER}/k8s/namespace-staging.yaml" || true
           ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl apply --server-side --force-conflicts -f /home/${SSH_USER}/k8s/namespace-prod.yaml" || true
 
-      - name: Apply app manifests (server-side + retry)
+      # Phase 2 : App (namespaced)
+      - name: Apply manifests (server-side + retry)
         run: |
           for i in 1 2 3; do
             ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl apply --server-side --force-conflicts \
@@ -211,36 +269,18 @@ jobs:
               -n ${TARGET_NAMESPACE}" && break || sleep 5
           done
 
-      - name: Rollout & Healthcheck (hostPort/NodePort)
+      - name: Rollout & Healthcheck
         run: |
           set -e
           DEPLOY=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ${TARGET_NAMESPACE} get deploy -o jsonpath='{.items[0].metadata.name}'")
           ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ${TARGET_NAMESPACE} rollout status deploy/${DEPLOY} --timeout=300s"
-
           HOST=$(grep -m1 "host:" k8s/ingress.yaml | awk '{print $2}')
           CODE=$(curl --resolve ${HOST}:80:${EC2_IP} -s -o /dev/null -w "%{http_code}" http://${HOST}/ || echo "000")
-
           if [ "$CODE" = "000" ]; then
             NP=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ingress-nginx get svc ingress-nginx-controller -o jsonpath='{.spec.ports[?(@.port==80)].nodePort}'" || echo "")
             if [ -n "$NP" ]; then
               CODE=$(curl -s -o /dev/null -w "%{http_code}" http://${EC2_IP}:${NP}/ || echo "000")
             fi
           fi
-
           echo "HTTP code=$CODE"
           echo "$CODE" | grep -E "200|301|302" >/dev/null
-
-      - name: Artefacts K8s (toujours)
-        if: always()
-        run: |
-          mkdir -p artifacts
-          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ${TARGET_NAMESPACE} get all -o wide" > artifacts/get-all.txt || true
-          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ${TARGET_NAMESPACE} describe ingress" > artifacts/ingress.txt || true
-          tar czf artifacts-${TARGET_NAMESPACE}.tgz artifacts || true
-
-      - name: Upload artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: k8s-${{ env.TARGET_NAMESPACE }}
-          path: artifacts-*.tgz
