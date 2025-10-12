@@ -228,23 +228,7 @@ jobs:
             "for i in {1..30}; do sudo k3s kubectl -n kube-system get ds | grep -q svclb-ingress-nginx-controller && break || sleep 2; done; \
              sudo k3s kubectl -n kube-system get ds | grep svclb-ingress-nginx-controller || true"
 
-      - name: Normaliser la classe Ingress (nginx)
-        run: |
-          # crée la classe ingress 'nginx' si absente (safe heredoc via bash -s)
-          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "bash -s" <<'EOSSH'
-          set -e
-          if ! sudo k3s kubectl get ingressclass nginx >/dev/null 2>&1; then
-            cat <<'EOF' | sudo k3s kubectl apply -f -
-            apiVersion: networking.k8s.io/v1
-            kind: IngressClass
-            metadata:
-              name: nginx
-            spec:
-              controller: k8s.io/ingress-nginx
-            EOF
-          fi
-          EOSSH
-
+      
       - name: Namespaces (idempotent)
         run: |
           for NS in staging prod; do
