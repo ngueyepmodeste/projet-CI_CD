@@ -40,15 +40,17 @@ jobs:
           else
             echo "No k8s/ directory, skipping yamllint"
           fi
-      - name: Terraform init (retry)
-        run: |
-          for i in 1 2 3; do terraform init && break || sleep 5; done
+          
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.6.6
           terraform_wrapper: false
-
+          
+      - name: Terraform init (retry)
+        run: |
+          for i in 1 2 3; do terraform init && break || sleep 5; done
+          
       - name: Terraform validate
         run: terraform -chdir=infra/terraform validate
 
