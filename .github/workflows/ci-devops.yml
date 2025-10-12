@@ -1,4 +1,4 @@
-name: CI/CD DevOps (staging->prod, infinity loop)
+name: CI/CD DevOps (staging->prod)
 
 on:
   push:
@@ -21,40 +21,38 @@ env:
 jobs:
   # 1) PLAN
   plan:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: infra/terraform
-    steps:
-      - uses: actions/checkout@v4
+   runs-on: ubuntu-latest
+   steps:
+    - uses: actions/checkout@v4
 
-      - name: Install lint tools
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y yamllint
+    - name: Install lint tools
+      run: |
+        sudo apt-get update -y
+        sudo apt-get install -y yamllint
 
-      - name: YAML lint (k8s/)
-        run: |
-          if [ -d k8s ]; then
-            yamllint -c .yamllint.yml k8s || true
-          else
-            echo "No k8s/ directory, skipping yamllint"
-          fi
-          
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: 1.6.6
-          terraform_wrapper: false
-          
-      - name: Terraform init (retry)
-        run: |
-          for i in 1 2 3; do terraform init && break || sleep 5; done
-          
-      - name: Terraform validate
-        working-directory: infra/terraform
-        run: terraform -chdir=infra/terraform validate
+    - name: YAML lint (k8s/)
+      run: |
+        if [ -d k8s ]; then
+          yamllint -c .yamllint.yml k8s || true
+        else
+          echo "No k8s/ directory, skipping yamllint"
+        fi
 
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: 1.6.6
+        terraform_wrapper: false
+
+    - name: Terraform init (retry)
+      working-directory: infra/terraform
+      run: |
+        for i in 1 2 3; do terraform init && break || sleep 5; done
+
+    - name: Terraform validate
+      working-directory: infra/terraform
+      run: terraform validate
+      
   # 2) CODE
   code_quality:
     runs-on: ubuntu-latest
