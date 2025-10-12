@@ -292,25 +292,52 @@ jobs:
 
       - name: Rollout & Healthcheck
         run: |
-          set -e
+         set -e
+
           DEPLOY=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
-            "sudo k3s kubectl -n ${TARGET_NAMESPACE} get deploy -o jsonpath='{.items[0].metadata.name}'")
+          "sudo k3s kubectl -n ${TARGET_NAMESPACE} get deploy -o jsonpath='{.items[0].metadata.name}'")
           ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
-            "sudo k3s kubectl -n ${TARGET_NAMESPACE} rollout status deploy/${DEPLOY} --timeout=300s"
+          "sudo k3s kubectl -n ${TARGET_NAMESPACE} rollout status deploy/${DEPLOY} --timeout=300s"
 
-          HOST=$(grep -m1 "host:" k8s/ingress.yaml | awk '{print $2}')
-          echo "Host from ingress.yaml: ${HOST}"
-
-          CODE=$(curl -H "Host: ${HOST}" -s -o /dev/null -w "%{http_code}" http://${EC2_IP}/ || echo "000")
-
-          if [ "$CODE" = "000" ]; then
-            NP=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
-              "sudo k3s kubectl -n ingress-nginx get svc ingress-nginx-controller -o jsonpath='{.spec.ports[?(@.port==80)].nodePort}'" || echo "")
-            if [ -n "$NP" ]; then
-              CODE=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
-                "curl -H 'Host: ${HOST}' -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${NP}/" || echo "000")
-            fi
+    
+          HOST=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+          "sudo k3s kubectl -n ${TARGET_NAMESPACE} get ingress -o jsonpath='{.items[0].spec.rules[0].host}'" || echo "")
+          if [ -z "$HOST" ] || [ "$HOST" = "null" ]; then
+  
+          HOST=$(awk '/host:[[:space:]]*/{print $2; exit}' k8s/ingress.yaml || echo "")
           fi
+         echo "Resolved Ingress host: ${HOST:-<empty>}"
 
-          echo "HTTP code=${CODE}"
-          echo "${CODE}" | grep -E "200|301|302" > /dev/null
+          if [ -n "$HOST" ] && [ "$HOST" != "null" ]; then
+         CODE=$(curl -H "Host: ${HOST}" -s -o /dev/null -w "%{http_code}" http://${EC2_IP}/ || echo "000")
+         else
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" http://${EC2_IP}/ || echo "000")
+         fi
+
+         if [ "$CODE" = "000" ] || [ "$CODE" = "404" ]; then
+          NP=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+          "sudo k3s kubectl -n ingress-nginx get svc ingress-nginx-controller -o jsonpath='{.spec.ports[?(@.port==80)].nodePort}'" \
+         || echo "")
+         echo "NodePort(80)=${NP}"
+         if [ -n "$NP" ]; then
+         if [ -n "$HOST" ] && [ "$HOST" != "null" ]; then
+          CODE=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+            "curl -H 'Host: ${HOST}' -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${NP}/" || echo "000")
+         else
+          CODE=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+            "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${NP}/" || echo "000")
+              fi
+            fi
+         fi
+
+         echo "HTTP code=${CODE}"
+         echo "${CODE}" | grep -E "200|301|302" >/dev/null || {
+         echo "---- DEBUG ingress (namespace ${TARGET_NAMESPACE}) ----"
+         ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ${TARGET_NAMESPACE} get ingress -o yaml || true"
+         echo "---- DEBUG svc ingress-nginx-controller ----"
+         ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ingress-nginx get svc ingress-nginx-controller -o yaml || true"
+         echo "---- DEBUG logs controller (last 80 lines) ----"
+         ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ingress-nginx logs deploy/ingress-nginx-controller --tail=80 || true"
+         exit 1
+         
+         }
