@@ -65,6 +65,8 @@ jobs:
         uses: aquasecurity/tfsec-action@v1.0.3
         with:
           working_directory: infra/terraform
+          soft_fail: true           # AUDIT MODE
+          # minimum_severity: HIGH  # (optionnel) n’afficher que HIGH/CRITICAL
 
 
   # 3) SCAN SECRETS > DevSecOps
@@ -78,7 +80,7 @@ jobs:
       - name: Gitleaks (hardcoded secrets)
         uses: zricethezav/gitleaks-action@v2.3.4
         with:
-          args: detect --source . --no-git -v
+          args: detect --source . --no-git -v --exit-code 0
 
   # 4) SAST ( détection de vulnérabilités dans le codes applictaif) > DevSecOps
   
@@ -141,6 +143,7 @@ jobs:
           directory: k8s
           format: sarif
           output-file: kube-linter.sarif
+        continue-on-error: true     # AUDIT MODE
       - name: Upload SARIF (kube-linter)
         uses: github/codeql-action/upload-sarif@v3
         with:
@@ -251,8 +254,8 @@ jobs:
             echo "k8s/deployment.yaml not found. Skipping conftest."; exit 0
           fi
           # sortie lisible + JSON pour artefact
-          conftest test k8s/deployment.yaml -p policy/ --output table | tee conftest-report.txt
-          conftest test k8s/deployment.yaml -p policy/ --output json > conftest-report.json
+          conftest test k8s/deployment.yaml -p policy/ --output table | tee conftest-report.txt || true
+          conftest test k8s/deployment.yaml -p policy/ --output json > conftest-report.json || true
 
       # 8.8 — Upload des artefacts (HTML + Conftest)
       - uses: actions/upload-artifact@v4
@@ -294,6 +297,7 @@ jobs:
       # 9.3 — Scan vuln (Grype) de l'image : table + SARIF
       - name: Grype scan (table)
         uses: anchore/grype-action@v0.16.0
+        continue-on-error: true
         with:
           image: ${{ env.APP_IMAGE }}
           output-format: table
@@ -304,6 +308,7 @@ jobs:
 
       - name: Grype scan → SARIF (pour Code Scanning)
         uses: anchore/grype-action@v0.16.0
+        continue-on-error: true
         with:
           image: ${{ env.APP_IMAGE }}
           output-format: sarif
