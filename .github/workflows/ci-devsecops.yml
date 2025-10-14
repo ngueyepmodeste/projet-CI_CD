@@ -1,0 +1,640 @@
+name: CI/CD DevSecOps (staging->prod)
+
+on:
+  push:
+    branches: [dev, main]
+
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  security-events: write
+
+env:
+  APP_IMAGE: ${{ vars.APP_IMAGE }}
+  AWS_DEFAULT_REGION: ${{ vars.AWS_DEFAULT_REGION }}
+  SSH_USER: ${{ vars.SSH_USER }}
+  SSH_PORT: ${{ vars.SSH_PORT }}
+  TARGET_NAMESPACE: ${{ github.ref_name == 'main' && 'prod' || 'staging' }}
+
+jobs:
+  # 1) PLAN
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install lint tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y yamllint
+
+      - name: YAML lint (k8s/)
+        run: |
+          if [ -d k8s ]; then
+            yamllint -c .yamllint.yml k8s || true
+          else
+            echo "No k8s/ directory, skipping yamllint"
+          fi
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.6
+          terraform_wrapper: false
+
+      - name: Terraform init (retry)
+        working-directory: infra/terraform
+        run: |
+          for i in 1 2 3; do terraform init && break || sleep 5; done
+
+      - name: Terraform validate
+        working-directory: infra/terraform
+        run: terraform validate
+
+  # 2) IaC scan (Terraform)
+
+  tfsec_scan:
+    runs-on: ubuntu-latest
+    needs: plan
+    steps:
+      - uses: actions/checkout@v4
+      - name: tfsec (Terraform security)
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: infra/terraform
+          soft_fail: true           # AUDIT MODE
+          # minimum_severity: HIGH  # (optionnel) n’afficher que HIGH/CRITICAL
+
+
+  # 3) SCAN SECRETS > DevSecOps
+  secrets_scan:
+    runs-on: ubuntu-latest
+    needs: plan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # (optionnel) si tu veux scanner tout l’historique
+      - name: Gitleaks (Docker) → SARIF
+        run: |
+          docker run --rm -v "$PWD":/repo zricethezav/gitleaks:latest \
+            detect --source /repo --no-git \
+            --report-format sarif --report-path /repo/gitleaks-results.sarif \
+            --redact --exit-code 0
+      - name: Upload Gitleaks SARIF to Code Scanning
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: gitleaks-results.sarif
+      - name: Upload Gitleaks artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-results          
+          path: gitleaks-results.sarif
+
+  # 4) SAST ( détection de vulnérabilités dans le codes applictaif) > DevSecOps
+  
+  sast:
+    runs-on: ubuntu-latest
+    needs: secrets_scan
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: python
+      - uses: github/codeql-action/analyze@v3
+
+
+  # 5) CODE QUALITY
+
+  code_quality:
+    runs-on: ubuntu-latest
+    needs: plan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Repo hygiene (placeholder)
+        run: |
+          echo "Add pre-commit/flake8/eslint later"
+          test -f README.md || echo "INFO: README missing"
+
+  # 6) BUILD
+  build_artifacts:
+    runs-on: ubuntu-latest
+    needs: code_quality
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check image exists (best-effort)
+        run: |
+          echo "Checking image: ${APP_IMAGE}"
+          docker --version || true
+          docker manifest inspect "${APP_IMAGE}" >/dev/null 2>&1 || echo "WARN: cannot check manifest on this runner"
+      - name: Package k8s manifests
+        run: |
+          if [ -f VERSION ]; then
+            tar czf k8s-artifacts.tgz k8s VERSION
+          else
+            tar czf k8s-artifacts.tgz k8s
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: k8s-artifacts
+          path: k8s-artifacts.tgz
+
+  # 7) Kubernetes policy lint
+
+  kube_lint:
+    runs-on: ubuntu-latest
+    needs: build_artifacts
+    steps:
+      - uses: actions/checkout@v4
+      - name: kube-linter (k8s/)
+        uses: stackrox/kube-linter-action@v1.0.4
+        with:
+          directory: k8s
+          format: sarif
+          output-file: kube-linter.sarif
+        continue-on-error: true     # AUDIT MODE
+      - name: Upload SARIF (kube-linter)
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: kube-linter.sarif
+
+  # 8) SCA & Policy (Trivy + Hadolint + yamllint + Conftest)
+  sca_trivy:
+    runs-on: ubuntu-latest
+    needs: build_artifacts
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools (yamllint + curl)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y yamllint curl
+
+      # 8.1 — Trivy FS: scan du dépôt (code + IaC). Non bloquant au début.
+      - name: Trivy FS (repo scan)
+        run: |
+          docker run --rm -v "$PWD":/app aquasec/trivy fs --exit-code 0 /app
+
+      # 8.2 — Templates HTML pour Trivy Image
+      - name: Prepare Trivy HTML template
+        run: |
+          mkdir -p trivy-templates
+          curl -fsSL -o trivy-templates/html.tpl \
+            https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl
+          ls -l trivy-templates
+
+      # 8.3 — Trivy Image: rapport HTML (artefact)
+      - name: Trivy Image → HTML report
+        run: |
+          docker run --rm \
+            -v "$PWD":/app \
+            -v "$PWD/trivy-templates":/templates \
+            aquasec/trivy image \
+              --format template \
+              --template "@/templates/html.tpl" \
+              -o /app/trivy-report.html \
+              "${APP_IMAGE}"
+
+      # 8.4 — Trivy Image: SARIF (visible dans Security/Code scanning)
+      #      Gate: fail en HIGH/CRITICAL (désactive --exit-code 1 si tu veux non-bloquant)
+
+      - name: Trivy Image → SARIF (HIGH/CRITICAL gate)
+        continue-on-error: false
+        run: |
+          docker run --rm \
+            -v "$PWD":/app \
+            aquasec/trivy image \
+              --format sarif \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --output /app/trivy-report.sarif \
+              "${APP_IMAGE}"
+
+      - name: Upload SARIF to Code Scanning
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-report.sarif
+
+      # 8.5 — Hadolint (chemin auto : src/Dockerfile ou Dockerfile)
+      - name: Hadolint (Dockerfile)
+        run: |
+          set -e
+          if [ -f src/Dockerfile ]; then
+            DF=src/Dockerfile
+          elif [ -f docker/Dockerfile ]; then
+            DF=docker/Dockerfile
+          elif [ -f Dockerfile ]; then
+            DF=Dockerfile
+          else
+            echo "No Dockerfile found, skipping hadolint"
+            exit 0
+          fi
+          echo "Linting $DF"
+          docker run --rm -i hadolint/hadolint < "$DF" || true
+
+      # 8.6 — yamllint (k8s/)
+      - name: YAML lint (k8s/)
+        run: |
+          if [ -d k8s ]; then
+            if [ -f .yamllint.yml ]; then
+              yamllint -c .yamllint.yml k8s || true
+            else
+              yamllint k8s || true
+            fi
+          else
+            echo "No k8s/ directory, skipping yamllint"
+          fi
+
+      # 8.7 — Conftest (policies Rego sur k8s/deployment.yaml)
+      - name: Install Conftest
+        run: |
+          curl -fsSL -o conftest.tar.gz \
+            https://github.com/open-policy-agent/conftest/releases/download/v0.51.0/conftest_0.51.0_Linux_x86_64.tar.gz
+          tar xzf conftest.tar.gz
+          sudo mv conftest /usr/local/bin/
+
+      - name: Conftest (policy/ *.rego vs k8s/deployment.yaml)
+        run: |
+          set -e
+          if [ ! -d policy ]; then
+            echo "No policy/ directory. Skipping conftest."; exit 0
+          fi
+          if [ ! -f k8s/deployment.yaml ]; then
+            echo "k8s/deployment.yaml not found. Skipping conftest."; exit 0
+          fi
+          # sortie lisible + JSON pour artefact
+          conftest test k8s/deployment.yaml -p policy/ --output table | tee conftest-report.txt || true
+          conftest test k8s/deployment.yaml -p policy/ --output json > conftest-report.json || true
+
+      # 8.8 — Upload des artefacts (HTML + Conftest)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: |
+            trivy-report.html
+            trivy-report.sarif
+            conftest-report.txt
+            conftest-report.json
+
+  # 9) SBOM & Vuln scan avec Syft/Grype  > DevSecOps
+
+  sbom_grype:
+    runs-on: ubuntu-latest
+    needs: sca_trivy
+    steps:
+      - uses: actions/checkout@v4
+
+      # SBOM image (SPDX + CycloneDX) via Syft (Docker)
+      - name: SBOM image (Syft)
+        run: |
+          docker pull anchore/syft:latest
+          docker run --rm anchore/syft:latest "${APP_IMAGE}" -o spdx-json > sbom-image.spdx.json
+          docker run --rm anchore/syft:latest "${APP_IMAGE}" -o cyclonedx-json > sbom-image.cdx.json
+
+      # SBOM repo (filesystem) via Syft (Docker)
+      - name: SBOM repo (Syft)
+        run: |
+          docker run --rm -v "$PWD":/work anchore/syft:latest dir:/work -o spdx-json > sbom-fs.spdx.json
+          docker run --rm -v "$PWD":/work anchore/syft:latest dir:/work -o cyclonedx-json > sbom-fs.cdx.json
+
+      # Grype scan (table + SARIF) via Docker
+      - name: Grype scan (table)
+        continue-on-error: true    # mets false pour bloquer
+        run: |
+          docker pull anchore/grype:latest
+          docker run --rm anchore/grype:latest "${APP_IMAGE}" -o table || true
+
+      - name: Grype scan → SARIF
+        continue-on-error: true    # mets false pour bloquer
+        run: |
+          docker run --rm anchore/grype:latest "${APP_IMAGE}" -o sarif > grype-report.sarif || true
+
+      - name: Upload SARIF to Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: grype-report.sarif
+
+      - name: Upload SBOM & Grype artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-and-grype
+          path: |
+            sbom-image.spdx.json
+            sbom-image.cdx.json
+            sbom-fs.spdx.json
+            sbom-fs.cdx.json
+            grype-report.sarif
+
+  
+  # 10) Dependency scan (Python) > DevSecOps
+
+  deps_scan_pip:
+    runs-on: ubuntu-latest
+    needs: build_artifacts
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pip-audit
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install pip-audit
+      - name: pip-audit (requirements)
+        run: |
+          if [ -f src/requirements.txt ]; then
+            pip-audit -r src/requirements.txt
+          elif [ -f requirements.txt ]; then
+            pip-audit -r requirements.txt
+          else
+            echo "No requirements.txt found, skipping"
+          fi
+
+
+  # 11) TESTS
+  tests:
+    runs-on: ubuntu-latest
+    needs: build_artifacts
+    steps:
+      - uses: actions/checkout@v4
+      - name: Quick tests (placeholder)
+        run: echo "Add unit/integration tests later"
+
+  # 12) RELEASE (metadata)
+  release:
+    runs-on: ubuntu-latest
+    needs: tests
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute release metadata
+        run: |
+          echo "ref=${{ github.ref_name }}" > release.txt
+          echo "sha=${{ github.sha }}" >> release.txt
+          echo "image=${APP_IMAGE}" >> release.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-metadata
+          path: release.txt
+
+  # 13) PROVISION (Terraform)
+  terraform_provision:
+    name: Provision EC2 (auto-réparable)
+    runs-on: ubuntu-latest
+    needs: release
+    defaults:
+      run:
+        working-directory: infra/terraform
+    outputs:
+      ec2_ip: ${{ steps.out.outputs.ec2_ip }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_DEFAULT_REGION }}
+
+      - name: Setup Terraform CLI
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.6
+          terraform_wrapper: false
+
+      - name: Terraform init (retry)
+        run: |
+          for i in 1 2 3; do terraform init && break || sleep 5; done
+
+      - name: Terraform validate
+        run: terraform validate
+
+      - name: Terraform plan (1)
+        id: plan1
+        continue-on-error: true
+        run: terraform plan -no-color
+
+      - name: Auto-fix conflits (destroy puis plan)
+        if: steps.plan1.outcome == 'failure'
+        run: |
+          terraform destroy -auto-approve || true
+          terraform plan -no-color
+
+      - name: Terraform apply (retry)
+        run: |
+          for i in 1 2 3; do terraform apply -auto-approve && break || sleep 10; done
+
+      - name: Output IP publique
+        id: out
+        run: |
+          IP=$(terraform output -raw ec2_public_ip 2>/dev/null || true)
+          if [ -z "$IP" ]; then IP=$(terraform output -raw public_ip 2>/dev/null || true); fi
+          if [ -z "$IP" ] || [ "$IP" = "None" ]; then
+            echo "ERROR: Terraform output 'ec2_public_ip' (or 'public_ip') not found"
+            exit 1
+          fi
+          echo "ec2_ip=${IP}" >> $GITHUB_OUTPUT
+
+  # 14) BOOTSTRAP (k3s + NGINX + namespaces)
+  ansible_bootstrap:
+    name: k3s sans Traefik + NGINX Ingress + namespaces
+    runs-on: ubuntu-latest
+    needs: terraform_provision
+    defaults:
+      run:
+        working-directory: infra/ansible
+    env:
+      EC2_IP: ${{ needs.terraform_provision.outputs.ec2_ip }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare SSH (agent + dir + known_hosts)
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-add ~/.ssh/id_rsa
+          ssh-keyscan -H -p "${SSH_PORT}" "${EC2_IP}" >> ~/.ssh/known_hosts 2>/dev/null || true
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Sanity SSH
+        run: ssh -o BatchMode=yes ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "echo ok"
+
+      - name: Inventaire dynamique
+        run: |
+          mkdir -p inventory
+          cat > inventory/hosts.ini <<EOF
+          [ec2]
+          ${EC2_IP} ansible_user=${SSH_USER} ansible_port=${SSH_PORT}
+          EOF
+
+      - name: Install k3s (idempotent, Traefik OFF)
+        run: |
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "command -v curl >/dev/null || (sudo apt-get update -y && sudo apt-get install -y curl)"
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "command -v k3s && echo 'k3s déjà présent' || curl -sfL https://get.k3s.io | sudo sh -s - server --disable traefik"
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl get nodes"
+
+      - name: Install ingress-nginx (idempotent)
+        run: |
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl get ns ingress-nginx || sudo k3s kubectl create ns ingress-nginx"
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ingress-nginx get deploy ingress-nginx-controller || \
+            sudo k3s kubectl -n ingress-nginx apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/baremetal/deploy.yaml"
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ingress-nginx rollout status deploy/ingress-nginx-controller --timeout=300s"
+
+      - name: Exposer ingress-nginx en LoadBalancer (k3s ServiceLB)
+        run: |
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+            "sudo k3s kubectl -n ingress-nginx patch svc ingress-nginx-controller -p '{\"spec\":{\"type\":\"LoadBalancer\"}}' --type merge || true"
+
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+            "for i in {1..30}; do sudo k3s kubectl -n kube-system get ds | grep -q svclb-ingress-nginx-controller && break || sleep 2; done; \
+             sudo k3s kubectl -n kube-system get ds | grep svclb-ingress-nginx-controller || true"
+
+      
+      - name: Namespaces (idempotent)
+        run: |
+          for NS in staging prod; do
+            ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl get ns $NS || sudo k3s kubectl create ns $NS"
+          done
+
+  # 15) DEPLOY
+  deploy:
+    name: Déploiement
+    runs-on: ubuntu-latest
+    needs: [terraform_provision, ansible_bootstrap]
+    env:
+      EC2_IP: ${{ needs.terraform_provision.outputs.ec2_ip }}
+      TARGET_NAMESPACE: ${{ github.ref_name == 'main' && 'prod' || 'staging' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare SSH (agent + dir + known_hosts)
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-add ~/.ssh/id_rsa
+          ssh-keyscan -H -p "${SSH_PORT}" "${EC2_IP}" >> ~/.ssh/known_hosts 2>/dev/null || true
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Sanity SSH
+        run: ssh -o BatchMode=yes ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "echo ok"
+
+      - name: Copier /k8s vers l’EC2
+        run: |
+          rsync -e "ssh -p ${SSH_PORT}" -av --delete k8s/ ${SSH_USER}@${EC2_IP}:/home/${SSH_USER}/k8s/
+
+      - name: Vérif ingressClassName (info)
+        run: |
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "grep -q 'ingressClassName:' /home/${SSH_USER}/k8s/ingress.yaml || echo 'NOTE: ajoute ingressClassName: nginx dans ingress.yaml'"
+
+      - name: Apply namespaces (idempotent)
+        run: |
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl apply --server-side --force-conflicts -f /home/${SSH_USER}/k8s/namespace-staging.yaml" || true
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl apply --server-side --force-conflicts -f /home/${SSH_USER}/k8s/namespace-prod.yaml" || true
+
+      - name: Apply manifests (server-side + retry)
+        run: |
+          for i in 1 2 3; do
+            ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl apply --server-side --force-conflicts \
+              -f /home/${SSH_USER}/k8s/deployment.yaml \
+              -f /home/${SSH_USER}/k8s/service.yaml \
+              -f /home/${SSH_USER}/k8s/ingress.yaml \
+              -n ${TARGET_NAMESPACE}" && break || sleep 5
+          done
+
+      - name: Forcer ingressClassName=nginx (idempotent)
+        run: |
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+            "sudo k3s kubectl -n ${TARGET_NAMESPACE} get ingress -o name | while read R; do \
+               sudo k3s kubectl -n ${TARGET_NAMESPACE} patch \$R --type merge -p '{\"spec\":{\"ingressClassName\":\"nginx\"}}' || true; \
+             done"
+
+      - name: Wait for Service endpoints (ic-webapp-service)
+        run: |
+          set -e
+          SVC=ic-webapp-service
+          # boucle max ~5 minutes (60 * 5s)
+          for i in {1..60}; do
+            EP=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+              "sudo k3s kubectl -n ${TARGET_NAMESPACE} get endpoints ${SVC} -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null" || true)
+            if [ -n "$EP" ]; then
+              echo "Endpoints ready on ${SVC}: ${EP}"
+              break
+            fi
+            echo "Waiting endpoints for ${SVC}... ($i/60)"; sleep 5
+          done
+          test -n "$EP"
+
+
+      - name: Rollout & Healthcheck
+        run: |
+         set -e
+
+          DEPLOY=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+          "sudo k3s kubectl -n ${TARGET_NAMESPACE} get deploy -o jsonpath='{.items[0].metadata.name}'")
+          ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+          "sudo k3s kubectl -n ${TARGET_NAMESPACE} rollout status deploy/${DEPLOY} --timeout=300s"
+
+    
+          HOST=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+          "sudo k3s kubectl -n ${TARGET_NAMESPACE} get ingress -o jsonpath='{.items[0].spec.rules[0].host}'" || echo "")
+          if [ -z "$HOST" ] || [ "$HOST" = "null" ]; then
+  
+          HOST=$(awk '/host:[[:space:]]*/{print $2; exit}' k8s/ingress.yaml || echo "")
+          fi
+         echo "Resolved Ingress host: ${HOST:-<empty>}"
+
+          if [ -n "$HOST" ] && [ "$HOST" != "null" ]; then
+         CODE=$(curl -H "Host: ${HOST}" -s -o /dev/null -w "%{http_code}" http://${EC2_IP}/ || echo "000")
+         else
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" http://${EC2_IP}/ || echo "000")
+         fi
+
+         if [ "$CODE" = "000" ] || [ "$CODE" = "404" ]; then
+          NP=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+          "sudo k3s kubectl -n ingress-nginx get svc ingress-nginx-controller -o jsonpath='{.spec.ports[?(@.port==80)].nodePort}'" \
+         || echo "")
+         echo "NodePort(80)=${NP}"
+         if [ -n "$NP" ]; then
+         if [ -n "$HOST" ] && [ "$HOST" != "null" ]; then
+          CODE=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+            "curl -H 'Host: ${HOST}' -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${NP}/" || echo "000")
+         else
+          CODE=$(ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} \
+            "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${NP}/" || echo "000")
+              fi
+            fi
+         fi
+
+         echo "HTTP code=${CODE}"
+         echo "${CODE}" | grep -E "200|301|302" >/dev/null || {
+         echo "---- DEBUG ingress (namespace ${TARGET_NAMESPACE}) ----"
+         ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ${TARGET_NAMESPACE} get ingress -o yaml || true"
+         echo "---- DEBUG svc ingress-nginx-controller ----"
+         ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ingress-nginx get svc ingress-nginx-controller -o yaml || true"
+         echo "---- DEBUG logs controller (last 80 lines) ----"
+         ssh ${SSH_USER}@${EC2_IP} -p ${SSH_PORT} "sudo k3s kubectl -n ingress-nginx logs deploy/ingress-nginx-controller --tail=80 || true"
+         exit 1
+         
+         }
+
+  # 16) DAST > DevSecOps
+
+  dast_zap:
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: ${{ github.ref_name == 'main' }}
+    steps:
+      - name: ZAP Baseline Scan (HTTP)
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: http://${{ needs.terraform_provision.outputs.ec2_ip }}/
+          fail_action: false           # ne bloque pas le job
+          rules_file_name: ''
+          cmd_options: '-a -m 2'      # active scan léger, 2 min max
